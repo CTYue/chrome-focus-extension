@@ -156,6 +156,16 @@ describe('background', () => {
       expect(chrome.tabs.move).toHaveBeenCalledWith(11, { windowId: 1, index: -1 });
     });
 
+    test('re-pins pinned tabs after moving them', async () => {
+      chrome.windows.getAll.mockResolvedValue([mkWin(1), mkWin(2)]);
+      chrome.tabs.query.mockResolvedValue([mkTab(10, 2, { pinned: true }), mkTab(11, 2)]);
+
+      await fireWindowCreated(mkWin(2));
+
+      expect(chrome.tabs.update).toHaveBeenCalledWith(10, { pinned: true });
+      expect(chrome.tabs.update).not.toHaveBeenCalledWith(11, { pinned: true });
+    });
+
     test('closes the extra window after moving its tabs', async () => {
       chrome.windows.getAll.mockResolvedValue([mkWin(1), mkWin(2)]);
       chrome.tabs.query.mockResolvedValue([mkTab(10, 2)]);
@@ -238,6 +248,15 @@ describe('background', () => {
       await onTabCreated(mkTab(21, 1));
 
       expect(chrome.tabs.remove).toHaveBeenCalledWith(21);
+    });
+
+    test('never closes a pinned tab, even over the limit', async () => {
+      const tabs = Array.from({ length: 21 }, (_, i) => mkTab(i + 1, 1));
+      chrome.tabs.query.mockResolvedValue(tabs);
+
+      await onTabCreated(mkTab(21, 1, { pinned: true }));
+
+      expect(chrome.tabs.remove).not.toHaveBeenCalled();
     });
 
     test('sends a notification when a tab is blocked', async () => {
@@ -371,6 +390,18 @@ describe('background', () => {
       expect(chrome.windows.update).toHaveBeenCalledWith(1, { focused: true });
     });
 
+    test('re-pins pinned tabs after merging', async () => {
+      chrome.windows.getAll.mockResolvedValue([mkWin(1), mkWin(2)]);
+      chrome.tabs.query
+        .mockResolvedValueOnce([mkTab(1, 1)])
+        .mockResolvedValueOnce([mkTab(2, 2, { pinned: true })])
+        .mockResolvedValueOnce([mkTab(1, 1), mkTab(2, 1)]);
+
+      await callMerge();
+
+      expect(chrome.tabs.update.mock.calls).toEqual([[2, { pinned: true }]]);
+    });
+
     test('reports the correct tabsMoved count', async () => {
       chrome.windows.getAll.mockResolvedValue([mkWin(1), mkWin(2)]);
       chrome.tabs.query
@@ -427,6 +458,14 @@ describe('background', () => {
       expect(chrome.tabs.remove).not.toHaveBeenCalled();
       expect(chrome.notifications.create).not.toHaveBeenCalled();
       warn.mockRestore();
+    });
+
+    test('only considers unpinned tabs', async () => {
+      const pinned = page(1, OLD, { pinned: true });
+      await startWorker({ tabs: [pinned], times: { 1: { openedAt: ago(100), url: OLD } } });
+      chrome.tabs.query.mockImplementation(async (q) => (q.pinned === false ? [] : [pinned]));
+      await runCleanup();
+      expect(chrome.tabs.remove).not.toHaveBeenCalled();
     });
 
     test('never closes the active tab', async () => {
