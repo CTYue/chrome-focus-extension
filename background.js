@@ -17,6 +17,18 @@ async function getNormalWindows() {
   return all.filter((w) => !w.incognito);
 }
 
+// Chrome unpins a tab when it moves to another window, so moved tabs that were
+// pinned have to be pinned again.
+async function restorePins(tabs) {
+  for (const tab of tabs.filter((t) => t.pinned)) {
+    try {
+      await chrome.tabs.update(tab.id, { pinned: true });
+    } catch (_) {
+      // Tab may have already closed — ignore.
+    }
+  }
+}
+
 // ── Window / tab enforcement ──────────────────────────────────────────────────
 
 // Redirect extra windows: move their tabs into the oldest existing window.
@@ -51,6 +63,7 @@ chrome.windows.onCreated.addListener(async (newWindow) => {
       // Tab may have already closed or moved — ignore.
     }
   }
+  await restorePins(tabs);
 
   try {
     await chrome.windows.remove(newWindow.id);
@@ -90,6 +103,9 @@ chrome.tabs.onCreated.addListener(async (tab) => {
 
   // Record when this tab was opened so the age-cleanup alarm can use it.
   recordTabOpenTime(tab);
+
+  // Pinned tabs (e.g. restored at startup) are never closed.
+  if (tab.pinned) return;
 
   const settings = await getSettings();
   if (!settings.enabled || settings.maxTabs <= 0) return;
@@ -179,6 +195,7 @@ async function mergeAllWindows() {
       // Tab may have closed mid-merge — ignore.
     }
   }
+  await restorePins(allTabs);
 
   // Close any now-empty extra windows.
   const windowsMerged = normalWindows.length - 1;
