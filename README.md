@@ -101,14 +101,14 @@ When the user clicks **Merge Windows** in the popup:
 
 When **Auto-close old tabs** is enabled, a background alarm runs every hour and:
 
-1. Queries every non-pinned, non-extension tab
+1. Queries every non-pinned, non-extension tab, skipping the one currently showing in each window
 2. Checks its recorded open time against the configured age threshold
 3. Creates (or reuses) a bookmark folder named **"Closed Tabs"**
 4. Bookmarks the tab's title and URL into that folder
 5. Closes the tab
 6. Sends a notification summarising how many tabs were closed (if notifications are on)
 
-Tab open times are persisted in `chrome.storage.local` keyed by tab ID, so they survive service-worker restarts. Pinned tabs, `chrome://` pages, and extension pages are never touched.
+Tab open times are persisted in `chrome.storage.local`, so they survive service-worker and browser restarts. Chrome gives restored tabs new IDs, so after a restart saved times are matched back to tabs by URL. Tabs that were already open when the extension was installed count from that moment. Pinned tabs, incognito tabs, `chrome://` pages, and extension pages are never touched. A tab is only closed once its bookmark has been saved.
 
 ### Merge baseline
 
