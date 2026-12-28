@@ -89,7 +89,7 @@ chrome.tabs.onCreated.addListener(async (tab) => {
   if (url.startsWith('chrome-extension://')) return;
 
   // Record when this tab was opened so the age-cleanup alarm can use it.
-  recordTabOpenTime(tab.id);
+  recordTabOpenTime(tab);
 
   const settings = await getSettings();
   if (!settings.enabled || settings.maxTabs <= 0) return;
@@ -115,7 +115,7 @@ chrome.tabs.onCreated.addListener(async (tab) => {
 
 // Once the user closes tabs below maxTabs the merge baseline is no longer needed.
 // Also clean up the stored open-time for removed tabs.
-chrome.tabs.onRemoved.addListener(async (tabId, { windowId }) => {
+chrome.tabs.onRemoved.addListener(async (tabId, { windowId, isWindowClosing }) => {
   // Clean up merge baseline.
   if (mergeBaselines.has(windowId)) {
     const settings = await getSettings();
@@ -125,13 +125,7 @@ chrome.tabs.onRemoved.addListener(async (tabId, { windowId }) => {
     }
   }
 
-  // Clean up open-time record.
-  const stored = await chrome.storage.local.get('tabOpenTimes');
-  const tabOpenTimes = stored.tabOpenTimes || {};
-  if (tabId in tabOpenTimes) {
-    delete tabOpenTimes[tabId];
-    await chrome.storage.local.set({ tabOpenTimes });
-  }
+  await forgetTabOpenTime(tabId, windowId, isWindowClosing);
 });
 
 function notify(title, message) {
@@ -152,10 +146,12 @@ async function flashBadge() {
 }
 
 // Keep badge clear when settings change, and reschedule cleanup alarm if needed.
-chrome.storage.onChanged.addListener(async (changes) => {
+chrome.storage.onChanged.addListener(async (changes, areaName) => {
+  // storage.local holds tab open times and changes on every tab event.
+  if (areaName !== 'sync') return;
   await chrome.action.setBadgeText({ text: '' });
   if ('autoCloseTabs' in changes || 'maxTabAgeHours' in changes) {
-    await scheduleTabCleanup();
+    await scheduleTabCleanup({ restart: true });
   }
 });
 
@@ -214,14 +210,129 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
 // ── Tab age cleanup ───────────────────────────────────────────────────────────
 
-async function recordTabOpenTime(tabId) {
-  const stored = await chrome.storage.local.get('tabOpenTimes');
-  const tabOpenTimes = stored.tabOpenTimes || {};
-  if (!(tabId in tabOpenTimes)) {
-    tabOpenTimes[tabId] = Date.now();
-    await chrome.storage.local.set({ tabOpenTimes });
+// storage.local.tabOpenTimes:   { [tabId]: { openedAt, url } }
+// storage.local.orphanTabTimes: { expiresAt, items: [{ openedAt, url }] }
+//
+// Chrome gives restored tabs new IDs after a restart, so records whose tab is
+// gone become "orphans", which restored tabs claim back by URL. Orphans expire
+// so that a page opened much later doesn't inherit an old tab's age.
+
+const CLEANUP_ALARM = 'checkOldTabs';
+const ORPHAN_TTL_MS = 10 * 60 * 1000;
+
+let trackingQueue = Promise.resolve();
+let reconciled = false; // once per service-worker start
+
+// Run changes to the records one at a time; concurrent read-modify-writes
+// would overwrite each other.
+function updateTracking(change) {
+  const run = trackingQueue.then(async () => {
+    const stored = await chrome.storage.local.get(['tabOpenTimes', 'orphanTabTimes']);
+    const state = {
+      records: stored.tabOpenTimes || {},
+      orphans: stored.orphanTabTimes || { expiresAt: 0, items: [] },
+    };
+    if (!reconciled) reconciled = await reconcile(state);
+    await change?.(state);
+    await chrome.storage.local.set({
+      tabOpenTimes: state.records,
+      orphanTabTimes: state.orphans,
+    });
+    return state.records;
+  });
+  trackingQueue = run.catch((err) => console.error('Tab age tracking failed:', err));
+  return run;
+}
+
+function getTabUrl(tab) {
+  return tab.url || tab.pendingUrl || '';
+}
+
+// Remove and return the oldest unexpired open time saved for this URL.
+function claimOrphan(orphans, url) {
+  if (!url || Date.now() > orphans.expiresAt) return undefined;
+  const matches = orphans.items.filter((o) => o.url === url);
+  if (matches.length === 0) return undefined;
+  const oldest = matches.reduce((a, b) => (b.openedAt < a.openedAt ? b : a));
+  orphans.items.splice(orphans.items.indexOf(oldest), 1);
+  return oldest.openedAt;
+}
+
+function trackTab({ records, orphans }, tab) {
+  if (tab.incognito) return; // never write private URLs to disk
+  const url = getTabUrl(tab);
+  const existing = records[tab.id];
+  if (existing) {
+    // Versions up to 1.0.0 stored a bare timestamp.
+    const openedAt = typeof existing === 'number' ? existing : existing.openedAt;
+    records[tab.id] = { openedAt, url: url || existing.url || '' };
+  } else {
+    records[tab.id] = { openedAt: claimOrphan(orphans, url) ?? Date.now(), url };
   }
 }
+
+// Match the records to the tabs that are actually open. Returns false if there
+// are no tabs yet, in which case the records must be left alone.
+async function reconcile(state) {
+  const tabs = await chrome.tabs.query({});
+  if (tabs.length === 0) return false;
+
+  const openIds = new Set(tabs.map((tab) => String(tab.id)));
+  const lost = [];
+  for (const [id, record] of Object.entries(state.records)) {
+    if (openIds.has(id)) continue;
+    if (record.url) lost.push(record);
+    delete state.records[id];
+  }
+
+  if (Date.now() > state.orphans.expiresAt) state.orphans.items = [];
+  if (lost.length > 0) {
+    state.orphans.items.push(...lost);
+    state.orphans.expiresAt = Date.now() + ORPHAN_TTL_MS;
+  }
+
+  for (const tab of tabs) trackTab(state, tab);
+  return true;
+}
+
+function recordTabOpenTime(tab) {
+  return updateTracking((state) => trackTab(state, tab));
+}
+
+async function forgetTabOpenTime(tabId, windowId, isWindowClosing) {
+  if (isWindowClosing) {
+    // Closing the last window can be how the browser is quit. Keep the records
+    // so the tabs can reclaim them if Chrome restores the session.
+    const others = (await getNormalWindows()).filter((w) => w.id !== windowId);
+    if (others.length === 0) {
+      reconciled = false;
+      return;
+    }
+  }
+  await updateTracking(({ records }) => {
+    delete records[tabId];
+  });
+}
+
+// Navigation doesn't change a tab's age, but restarts match on the latest URL.
+chrome.tabs.onUpdated.addListener(async (tabId, { url }) => {
+  if (!url) return;
+  await updateTracking(({ records, orphans }) => {
+    const record = records[tabId];
+    if (!record) return;
+    // The URL can be unknown when a restored tab is first reported.
+    if (!record.url) record.openedAt = claimOrphan(orphans, url) ?? record.openedAt;
+    record.url = url;
+  });
+});
+
+chrome.tabs.onReplaced.addListener(async (addedTabId, removedTabId) => {
+  await updateTracking(({ records }) => {
+    if (!records[removedTabId]) return;
+    records[addedTabId] = records[removedTabId];
+    delete records[removedTabId];
+  });
+});
 
 async function findOrCreateBookmarkFolder(title) {
   const results = await chrome.bookmarks.search({ title });
@@ -238,55 +349,68 @@ async function closeOldTabs() {
   const thresholdMs = settings.maxTabAgeHours * 60 * 60 * 1000;
   const now = Date.now();
 
-  const stored = await chrome.storage.local.get('tabOpenTimes');
-  const tabOpenTimes = stored.tabOpenTimes || {};
+  const records = await updateTracking();
 
-  // Pinned tabs and extension/browser-internal pages are never touched.
+  // Pinned tabs, the tab showing in each window, and extension/browser-internal
+  // pages are never touched.
   const allTabs = await chrome.tabs.query({ pinned: false });
   const toClose = allTabs.filter((tab) => {
-    const url = tab.pendingUrl || tab.url || '';
+    if (tab.active) return false;
+    const url = getTabUrl(tab);
     if (url.startsWith('chrome-extension://') || url.startsWith('chrome://')) return false;
     if (!url || url === 'about:blank' || url === 'about:newtab') return false;
-    const openedAt = tabOpenTimes[tab.id];
-    return openedAt !== undefined && now - openedAt >= thresholdMs;
+    const record = records[tab.id];
+    return record !== undefined && now - record.openedAt >= thresholdMs;
   });
 
   if (toClose.length === 0) return;
 
   const folderId = await findOrCreateBookmarkFolder('Closed Tabs');
+  let closedCount = 0;
   for (const tab of toClose) {
     try {
+      // If the bookmark can't be saved, this throws and the tab stays open.
       await chrome.bookmarks.create({
         parentId: folderId,
-        title: tab.title || tab.url,
-        url: tab.url,
+        title: tab.title || getTabUrl(tab),
+        url: getTabUrl(tab),
       });
-    } catch (_) {}
-    try {
       await chrome.tabs.remove(tab.id);
-    } catch (_) {}
+      closedCount++;
+    } catch (err) {
+      console.warn('Could not close old tab:', err);
+    }
   }
 
-  if (settings.notifyBlocked) {
+  if (settings.notifyBlocked && closedCount > 0) {
     notify(
       'Old tabs closed',
-      `${toClose.length} tab${toClose.length > 1 ? 's' : ''} older than ${settings.maxTabAgeHours}h were bookmarked under "Closed Tabs" and closed.`
+      `${closedCount} tab${closedCount > 1 ? 's' : ''} older than ${settings.maxTabAgeHours}h were bookmarked under "Closed Tabs" and closed.`
     );
   }
 }
 
-async function scheduleTabCleanup() {
-  await chrome.alarms.clear('checkOldTabs');
+// Leave a running alarm alone unless settings changed: recreating it on every
+// browser start restarts its countdown, so short sessions would never reach it.
+async function scheduleTabCleanup({ restart = false } = {}) {
   const settings = await getSettings();
-  if (settings.autoCloseTabs) {
-    chrome.alarms.create('checkOldTabs', { periodInMinutes: 60 });
+  if (!settings.autoCloseTabs) {
+    await chrome.alarms.clear(CLEANUP_ALARM);
+    return;
   }
+  if (!restart && (await chrome.alarms.get(CLEANUP_ALARM))) return;
+  await chrome.alarms.create(CLEANUP_ALARM, { delayInMinutes: 1, periodInMinutes: 60 });
 }
 
-chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === 'checkOldTabs') closeOldTabs();
+chrome.alarms.onAlarm.addListener(async (alarm) => {
+  if (alarm.name === CLEANUP_ALARM) await closeOldTabs();
 });
 
-// Re-register the alarm whenever the service worker starts up.
-chrome.runtime.onInstalled.addListener(scheduleTabCleanup);
-chrome.runtime.onStartup.addListener(scheduleTabCleanup);
+// These events wake the service worker on install and browser start.
+chrome.runtime.onInstalled.addListener(() => scheduleTabCleanup());
+chrome.runtime.onStartup.addListener(() => scheduleTabCleanup());
+
+// Alarms aren't guaranteed to survive a restart, and tabs may already be open,
+// so check both whenever the service worker starts.
+scheduleTabCleanup();
+updateTracking();

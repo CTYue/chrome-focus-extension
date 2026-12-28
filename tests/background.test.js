@@ -4,7 +4,25 @@ jest.useFakeTimers();
 
 // ── Chrome API mock factory ──────────────────────────────────────────────────
 
+// Minimal in-memory chrome.storage area.
+function makeStorageArea() {
+  const data = {};
+  return {
+    data,
+    get: jest.fn(async (keys) => {
+      const list = keys == null ? Object.keys(data) : [].concat(keys);
+      const out = {};
+      for (const k of list) if (k in data) out[k] = structuredClone(data[k]);
+      return out;
+    }),
+    set: jest.fn(async (items) => {
+      Object.assign(data, structuredClone(items));
+    }),
+  };
+}
+
 function makeChrome() {
+  const alarms = new Map();
   return {
     windows: {
       onCreated: { addListener: jest.fn() },
@@ -15,6 +33,8 @@ function makeChrome() {
     tabs: {
       onCreated: { addListener: jest.fn() },
       onRemoved: { addListener: jest.fn() },
+      onUpdated: { addListener: jest.fn() },
+      onReplaced: { addListener: jest.fn() },
       query:     jest.fn().mockResolvedValue([]),
       move:      jest.fn().mockResolvedValue(undefined),
       remove:    jest.fn().mockResolvedValue(undefined),
@@ -22,7 +42,19 @@ function makeChrome() {
     },
     storage: {
       sync:      { get: jest.fn() },
+      local:     makeStorageArea(),
       onChanged: { addListener: jest.fn() },
+    },
+    alarms: {
+      _alarms: alarms,
+      onAlarm: { addListener: jest.fn() },
+      get:    jest.fn(async (name) => alarms.get(name)),
+      create: jest.fn(async (name, info) => { alarms.set(name, { name, ...info }); }),
+      clear:  jest.fn(async (name) => alarms.delete(name)),
+    },
+    bookmarks: {
+      search: jest.fn().mockResolvedValue([]),
+      create: jest.fn(async (b) => ({ id: b.url ? 'bm' : 'folder1', ...b })),
     },
     notifications: { create: jest.fn() },
     action: {
@@ -30,7 +62,9 @@ function makeChrome() {
       setBadgeBackgroundColor: jest.fn().mockResolvedValue(undefined),
     },
     runtime: {
-      onMessage: { addListener: jest.fn() },
+      onMessage:   { addListener: jest.fn() },
+      onInstalled: { addListener: jest.fn() },
+      onStartup:   { addListener: jest.fn() },
     },
   };
 }
@@ -46,19 +80,27 @@ const mkTab = (id, windowId, extra = {}) => ({ id, windowId, active: false, ...e
 describe('background', () => {
   let onWindowCreated, onTabCreated, onTabRemoved, onMessage;
 
-  beforeEach(() => {
+  beforeEach(async () => {
     jest.resetModules();
 
     global.chrome = makeChrome();
     chrome.storage.sync.get.mockResolvedValue({ ...DEFAULTS });
+    chrome.tabs.query.mockResolvedValue([mkTab(1, 1)]); // Chrome has a tab open at startup
 
     require('../background.js');
+
 
     // Capture registered listeners
     onWindowCreated = chrome.windows.onCreated.addListener.mock.calls[0][0];
     onTabCreated    = chrome.tabs.onCreated.addListener.mock.calls[0][0];
     onTabRemoved    = chrome.tabs.onRemoved.addListener.mock.calls[0][0];
     onMessage       = chrome.runtime.onMessage.addListener.mock.calls[0][0];
+
+    // Let the service-worker startup work (alarm scheduling, tab reconciliation)
+    // finish, then forget those calls so tests only see their own.
+    await jest.runAllTimersAsync();
+    jest.clearAllMocks();
+    chrome.tabs.query.mockResolvedValue([]);
   });
 
   // Trigger mergeAllWindows through the message channel and await the result.
@@ -339,6 +381,158 @@ describe('background', () => {
       const result = await callMerge();
 
       expect(result.tabsMoved).toBe(3);
+    });
+  });
+
+  // ── Tab age cleanup ────────────────────────────────────────────────────────
+
+  describe('auto-close old tabs', () => {
+    const HOUR = 60 * 60 * 1000;
+    const AUTO = { ...DEFAULTS, autoCloseTabs: true, maxTabAgeHours: 48 };
+    const OLD = 'https://old.com';
+    const page = (id, url, extra = {}) => mkTab(id, 1, { url, title: url, ...extra });
+    const ago = (hours) => Date.now() - hours * HOUR;
+    const records = () => chrome.storage.local.data.tabOpenTimes;
+    const listener = (event) => event.addListener.mock.calls[0][0];
+    const runCleanup = () => listener(chrome.alarms.onAlarm)({ name: 'checkOldTabs' });
+
+    // Start a fresh service worker with the given open tabs and saved state.
+    async function startWorker({ tabs = [], times = {}, settings = AUTO, alarm } = {}) {
+      jest.resetModules();
+      global.chrome = makeChrome();
+      chrome.storage.sync.get.mockResolvedValue({ ...settings });
+      chrome.storage.local.data.tabOpenTimes = times;
+      chrome.tabs.query.mockResolvedValue(tabs);
+      if (alarm) chrome.alarms._alarms.set('checkOldTabs', alarm);
+      require('../background.js');
+      await jest.runAllTimersAsync();
+    }
+
+    test('bookmarks and closes only tabs past the threshold', async () => {
+      await startWorker({
+        tabs: [page(1, OLD), page(2, 'https://new.com')],
+        times: { 1: { openedAt: ago(49), url: OLD }, 2: { openedAt: ago(1), url: 'https://new.com' } },
+      });
+      await runCleanup();
+      expect(chrome.bookmarks.create).toHaveBeenCalledWith({ parentId: 'folder1', title: OLD, url: OLD });
+      expect(chrome.tabs.remove.mock.calls).toEqual([[1]]);
+    });
+
+    test('keeps the tab open when its bookmark cannot be saved', async () => {
+      const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+      await startWorker({ tabs: [page(1, OLD)], times: { 1: { openedAt: ago(49), url: OLD } } });
+      chrome.bookmarks.search.mockResolvedValue([{ id: 'f', title: 'Closed Tabs' }]);
+      chrome.bookmarks.create.mockRejectedValue(new Error('nope'));
+      await runCleanup();
+      expect(chrome.tabs.remove).not.toHaveBeenCalled();
+      expect(chrome.notifications.create).not.toHaveBeenCalled();
+      warn.mockRestore();
+    });
+
+    test('never closes the active tab', async () => {
+      await startWorker({
+        tabs: [page(1, OLD, { active: true })],
+        times: { 1: { openedAt: ago(100), url: OLD } },
+      });
+      await runCleanup();
+      expect(chrome.tabs.remove).not.toHaveBeenCalled();
+    });
+
+    test('does nothing when auto-close is off', async () => {
+      await startWorker({
+        tabs: [page(1, OLD)],
+        times: { 1: { openedAt: ago(100), url: OLD } },
+        settings: { ...AUTO, autoCloseTabs: false },
+      });
+      await runCleanup();
+      expect(chrome.tabs.remove).not.toHaveBeenCalled();
+    });
+
+    test('tracks tabs that were already open, but not incognito ones', async () => {
+      await startWorker({ tabs: [page(1, 'https://a.com'), page(2, 'https://b.com', { incognito: true })] });
+      expect(records()).toEqual({ 1: { openedAt: Date.now(), url: 'https://a.com' } });
+    });
+
+    test('keeps ages saved by version 1.0.0', async () => {
+      const openedAt = ago(49);
+      await startWorker({ tabs: [page(1, OLD)], times: { 1: openedAt } });
+      expect(records()).toEqual({ 1: { openedAt, url: OLD } });
+    });
+
+    test('restored tabs keep their age despite new IDs', async () => {
+      const [a, b] = [ago(49), ago(10)];
+      await startWorker({
+        tabs: [page(101, OLD), page(102, OLD), page(103, OLD)],
+        times: { 5: { openedAt: b, url: OLD }, 6: { openedAt: a, url: OLD } },
+      });
+      expect([101, 102, 103].map((id) => records()[id].openedAt)).toEqual([a, b, Date.now()]);
+    });
+
+    test('tabs restored after the worker starts keep their age', async () => {
+      const openedAt = ago(49);
+      await startWorker({ tabs: [page(100, 'https://x.com')], times: { 5: { openedAt, url: OLD } } });
+      await listener(chrome.tabs.onCreated)(page(101, '', { pendingUrl: OLD }));
+      await jest.runAllTimersAsync();
+      expect(records()[101].openedAt).toBe(openedAt);
+    });
+
+    test('a page opened long after a restart does not inherit an old age', async () => {
+      await startWorker({
+        tabs: [page(100, 'https://x.com')],
+        times: { 5: { openedAt: ago(49), url: OLD } },
+      });
+      jest.advanceTimersByTime(HOUR);
+      await listener(chrome.tabs.onCreated)(page(101, OLD));
+      await jest.runAllTimersAsync();
+      expect(records()[101].openedAt).toBe(Date.now());
+    });
+
+    test('closing the last window keeps ages for a later restore', async () => {
+      const openedAt = ago(49);
+      await startWorker({ tabs: [page(1, OLD)], times: { 1: { openedAt, url: OLD } } });
+      chrome.tabs.query.mockResolvedValue([]);
+      await listener(chrome.tabs.onRemoved)(1, { windowId: 1, isWindowClosing: true });
+      jest.advanceTimersByTime(HOUR);
+      chrome.tabs.query.mockResolvedValue([page(101, OLD)]);
+      await listener(chrome.tabs.onCreated)(page(101, OLD));
+      await jest.runAllTimersAsync();
+      expect(records()).toEqual({ 101: { openedAt, url: OLD } });
+    });
+
+    test('simultaneous tab events do not lose records', async () => {
+      await startWorker({ tabs: [page(100, 'https://x.com')] });
+      const onCreated = listener(chrome.tabs.onCreated);
+      await Promise.all([1, 2, 3, 4, 5].map((id) => onCreated(page(id, `https://${id}.com`))));
+      await jest.runAllTimersAsync();
+      expect(Object.keys(records())).toEqual(['1', '2', '3', '4', '5', '100']);
+    });
+
+    test('navigation keeps the age and closing drops the record', async () => {
+      const openedAt = ago(5);
+      await startWorker({ tabs: [page(1, OLD)], times: { 1: { openedAt, url: OLD } } });
+      await listener(chrome.tabs.onUpdated)(1, { url: 'https://b.com' });
+      expect(records()).toEqual({ 1: { openedAt, url: 'https://b.com' } });
+      await listener(chrome.tabs.onRemoved)(1, { windowId: 1, isWindowClosing: false });
+      expect(records()).toEqual({});
+    });
+
+    test('a worker start does not reset a running alarm', async () => {
+      await startWorker({ alarm: { name: 'checkOldTabs', periodInMinutes: 60 } });
+      await listener(chrome.runtime.onStartup)();
+      expect(chrome.alarms.create).not.toHaveBeenCalled();
+      expect(chrome.alarms.clear).not.toHaveBeenCalled();
+    });
+
+    test('changing the settings schedules a check a minute later', async () => {
+      await startWorker({ alarm: { name: 'checkOldTabs', periodInMinutes: 60 } });
+      await listener(chrome.storage.onChanged)({ maxTabAgeHours: {} }, 'sync');
+      expect(chrome.alarms.create).toHaveBeenCalledWith('checkOldTabs', { delayInMinutes: 1, periodInMinutes: 60 });
+    });
+
+    test('tab bookkeeping does not clear the badge', async () => {
+      await startWorker();
+      await listener(chrome.storage.onChanged)({ tabOpenTimes: {} }, 'local');
+      expect(chrome.action.setBadgeText).not.toHaveBeenCalled();
     });
   });
 });
